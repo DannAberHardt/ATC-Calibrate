@@ -99,7 +99,7 @@ function render() {
   const n = devices.size;
   $('bR1').disabled = busy || n < 2;
   $('bR2').disabled = busy || !avg;
-  $('bR3').disabled = busy || n < 2;
+  $('bR3').disabled = busy || n < 1;
   $('bAbort').disabled = !busy || aborted;
 }
 
