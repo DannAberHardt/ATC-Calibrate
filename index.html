@@ -45,6 +45,7 @@
   &nbsp; Pause zwischen Versuchen (s): <input id="pause" type="number" min="0" max="30" value="1.5" step="0.5" style="width:3.5em">
   <label><input type="checkbox" id="doTemp" checked> Temperatur</label>
   <label><input type="checkbox" id="doHumi" checked> Luftfeuchte</label>
+  <label title="Zeigt alle vom Gerät empfangenen Rohdaten im Log"><input type="checkbox" id="dbg" checked> Debug-Log</label>
 </div>
 <table>
   <thead><tr><th>Gerät</th><th>FW</th><th>Temp °C</th><th>Feuchte %</th><th>Offset T (aktuell)</th><th>Offset H (aktuell)</th><th>Neuer Offset T</th><th>Neuer Offset H</th><th>Status</th></tr></thead>
@@ -82,6 +83,7 @@ function log(s, cls) {
   $('log').appendChild(d); $('log').scrollTop = 1e9;
 }
 const hex2 = n => (n & 0xff).toString(16).padStart(2, '0');
+const hexs = v => Array.from(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)).map(hex2).join(' ');
 const f = (v, d = 2) => (v == null || isNaN(v)) ? '–' : v.toFixed(d);
 
 function render() {
@@ -182,6 +184,7 @@ async function openSession(e) {
   const chr = await svc.getCharacteristic(CHR);
   const handler = ev => {
     const v = ev.target.value;
+    if ($('dbg').checked) log(`${e.name} ← ${hexs(v)}`);
     for (const w of waiters.slice()) if (w.test(v)) { waiters.splice(waiters.indexOf(w), 1); w.resolve(v); }
   };
   chr.addEventListener('characteristicvaluechanged', handler);
@@ -191,8 +194,15 @@ async function openSession(e) {
     waiters.push(w);
     setTimeout(() => { const i = waiters.indexOf(w); if (i >= 0) { waiters.splice(i, 1); reject(new Error('Timeout Antwort 0x' + hex2(id))); } }, timeout);
   });
+  // Ablauf wie im Original-Flasher: Characteristic lesen, dann [0x33,0xC8] (Messwerte anfordern)
+  let initRead = null;
+  try { initRead = await chr.readValue(); if ($('dbg').checked) log(`${e.name} read ← ${hexs(initRead)}`); }
+  catch (err) { if ($('dbg').checked) log(`${e.name}: readValue: ${err.message}`, 'warn'); }
+  const measP = waitFor(0x33, 6);
+  measP.catch(() => {});
+  await chr.writeValue(new Uint8Array([0x33, 0xC8]));
   return {
-    chr, waitFor,
+    chr, waitFor, initRead, measP,
     async cmd(bytes, id, minLen) {
       const p = waitFor(id, minLen);
       await chr.writeValue(new Uint8Array(bytes));
@@ -200,6 +210,13 @@ async function openSession(e) {
     },
     close() { abortHooks.delete(abortHook); try { chr.removeEventListener('characteristicvaluechanged', handler); } catch (_) {} try { dev.gatt.disconnect(); } catch (_) {} }
   };
+}
+
+// Config: aus dem initialen readValue(), falls dort schon ein 0x55-Block steht, sonst per Kommando 0x55
+async function getCfg(s) {
+  const r = s.initRead;
+  if (r && r.byteLength > 8 && r.getUint8(0) === 0x55) return parseCfg55(r);
+  return parseCfg55(await s.cmd([0x55], 0x55, 8));
 }
 
 function parseCfg55(v) { // Antwort auf 0x55
@@ -228,19 +245,27 @@ const useSensCfg = ver => ver >= 0x47;
 async function readDevice(e, n) {
   const s = await openSession(e);
   try {
-    const c = parseCfg55(await s.cmd([0x55], 0x55, 8));
-    e.ver = c.ver; e.cfg = c;
-    if (useSensCfg(c.ver)) {
-      const sc = parseSens25(await s.cmd([0x25], 0x25, 16));
-      e.sens = sc; e.offT = sc.temp_z / 100; e.offH = sc.humi_z / 100;
-    } else {
-      e.sens = null; e.offT = c.temp_offset / 10; e.offH = c.humi_offset / 10;
-    }
-    // Messwerte: 0x33 abonniert die Messungen; mehrere Werte mitteln
+    // 1) Messwert (wie Original-Flasher)
     const ts = [], hs = [];
-    const first = s.waitFor(0x33, 6);
-    await s.chr.writeValue(new Uint8Array([0x33, 0xC8]));
-    let m = parseMeas33(await first); ts.push(m.t); hs.push(m.h); e.vbat = m.vbat;
+    let m = parseMeas33(await s.measP); ts.push(m.t); hs.push(m.h); e.vbat = m.vbat;
+    e.t = m.t; e.h = m.h;
+    // 2) Config/Offsets: optional - ohne sie gibt es trotzdem Messwerte (Runde 2 braucht sie aber)
+    try {
+      const c = await getCfg(s);
+      e.ver = c.ver; e.cfg = c;
+      if (useSensCfg(c.ver)) {
+        const sc = parseSens25(await s.cmd([0x25], 0x25, 16));
+        e.sens = sc; e.offT = sc.temp_z / 100; e.offH = sc.humi_z / 100;
+      } else {
+        e.sens = null; e.offT = c.temp_offset / 10; e.offH = c.humi_offset / 10;
+      }
+      e.cfgOk = true;
+    } catch (err) {
+      if (aborted || err instanceof AbortError) throw err;
+      e.cfgOk = false; e.ver = null; e.offT = e.offH = null;
+      log(`${e.name}: Config nicht lesbar (${err.message}) – nur Messwerte`, 'warn');
+    }
+    // 3) weitere Messungen mitteln
     for (let i = 1; i < n; i++) {
       m = parseMeas33(await s.waitFor(0x33, 6, Math.max(20000, setRespTimeout()))); ts.push(m.t); hs.push(m.h);
     }
@@ -253,7 +278,7 @@ async function writeOffsets(e, dT, dH, ctx = {}) {
   // Erneut verbinden, aktuelle Config frisch lesen (read-modify-write), Offset-Differenz aufaddieren
   const s = await openSession(e);
   try {
-    const c = parseCfg55(await s.cmd([0x55], 0x55, 8));
+    const c = await getCfg(s);
     if (useSensCfg(c.ver)) {
       const sc = parseSens25(await s.cmd([0x25], 0x25, 16));
       if (ctx.tz == null) { ctx.tz = sc.temp_z; ctx.hz = sc.humi_z; } // Basis nur beim 1. Versuch -> Wiederholung addiert nicht doppelt
