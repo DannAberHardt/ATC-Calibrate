@@ -53,6 +53,7 @@
   <tbody id="rows"></tbody>
   <tfoot><tr><th>Durchschnitt</th><th></th><th id="avgT">–</th><th id="avgH">–</th><th colspan="5"></th></tr></tfoot>
 </table>
+<div style="margin:.3em 0"><button id="bCopy">Log kopieren</button></div>
 <div id="log"></div>
 
 <script>
@@ -215,11 +216,11 @@ async function openSession(e) {
 }
 
 // Erste Messung: Antwortfenster in 3 Teile; kommt nichts, wird [0x33,0xC8] innerhalb derselben Verbindung erneut gesendet
-const firstSlice = () => Math.max(Math.min(3000, setRespTimeout()), setRespTimeout() / 3);
+const firstSlice = (i = 0) => i < 2 ? Math.min(2500, setRespTimeout()) : Math.max(2500, setRespTimeout() - 5000);
 async function firstMeasurement(e, s) {
   let lastErr;
   for (let i = 0; i < 3; i++) {
-    try { return parseMeas33(i === 0 ? await s.measP : await s.waitFor(0x33, 6, firstSlice())); }
+    try { return parseMeas33(i === 0 ? await s.measP : await s.waitFor(0x33, 6, firstSlice(i))); }
     catch (err) {
       if (aborted || err instanceof AbortError) throw err;
       lastErr = err;
@@ -404,6 +405,22 @@ $('bR3').onclick = () => runRound(async () => {
     log(`Spreizung: Temp ${f(Math.max(...ts) - Math.min(...ts))} °C, Feuchte ${f(Math.max(...hs) - Math.min(...hs))} %`, 'ok');
   }
 }, 'Prüfen');
+
+$('bCopy').onclick = async () => {
+  const head = `ATC-Calibrate ${BUILD.startsWith('__') ? 'lokal' : BUILD} | Versuche ${setRetries()}, Verb.-Timeout ${setConnTimeout() / 1000}s, Antwort-Timeout ${setRespTimeout() / 1000}s, Pause ${setPause() / 1000}s/${setDevPause() / 1000}s`;
+  const text = head + '\n' + [...$('log').children].map(c => c.textContent).join('\n');
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; }
+  catch (_) { // Fallback ohne Clipboard-API
+    try {
+      const ta = document.createElement('textarea'); ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select(); ok = document.execCommand('copy'); ta.remove();
+    } catch (__) {}
+  }
+  const b = $('bCopy'), old = 'Log kopieren';
+  b.textContent = ok ? 'Kopiert ✓' : 'Kopieren fehlgeschlagen';
+  setTimeout(() => { b.textContent = old; }, 2000);
+};
 
 if (!navigator.bluetooth) log('Web Bluetooth nicht verfügbar – Chrome/Edge über https oder localhost verwenden.', 'err');
 render();

@@ -25,6 +25,7 @@ Offset: Firmware < 0x47 im `0x55`-Block (int8, 0,1-Schritte, max ±12,7), ab 0x4
     node tests/sim-flaky.js    # zusätzlich: Verbindungsfehler und ausbleibende Antworten
     node tests/sim-abort.js    # Abbrechen-Button bei hängender Verbindung
     node tests/sim-resend.js   # Gerät ignoriert das erste Mess-Kommando: wird in derselben Verbindung wiederholt
+    node tests/sim-copy.js     # Button „Log kopieren“ (simulierte Zwischenablage)
     node tests/sim-nocfg.js    # Gerät antwortet nie auf 0x55: Messwerte gehen, Offsets werden nicht geschrieben
 
 **Stand:** nur mit simulierten Geräten getestet, **nicht mit echter Hardware**.
