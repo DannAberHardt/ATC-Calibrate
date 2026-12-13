@@ -41,7 +41,7 @@
   <br>
   Verbindungsversuche: <input id="retries" type="number" min="1" max="20" value="3" style="width:3.5em">
   &nbsp; Verbindungs-Timeout (s): <input id="ctimeout" type="number" min="3" max="120" value="15" style="width:3.5em">
-  &nbsp; Antwort-Timeout (s): <input id="rtimeout" type="number" min="2" max="120" value="8" style="width:3.5em">
+  &nbsp; Antwort-Timeout (s): <input id="rtimeout" type="number" min="2" max="120" value="15" style="width:3.5em">
   &nbsp; Pause zwischen Versuchen (s): <input id="pause" type="number" min="0" max="30" value="1.5" step="0.5" style="width:3.5em">
   <label><input type="checkbox" id="doTemp" checked> Temperatur</label>
   <label><input type="checkbox" id="doHumi" checked> Luftfeuchte</label>
@@ -140,7 +140,7 @@ $('bScan').onclick = async () => {
 const num = (id, def, min, max) => { const v = parseFloat($(id).value); return isNaN(v) ? def : Math.min(max, Math.max(min, v)); };
 const setRetries = () => Math.round(num('retries', 3, 1, 20));
 const setConnTimeout = () => num('ctimeout', 15, 3, 120) * 1000;
-const setRespTimeout = () => num('rtimeout', 8, 2, 120) * 1000;
+const setRespTimeout = () => num('rtimeout', 15, 2, 120) * 1000;
 const setPause = () => num('pause', 1.5, 0, 30) * 1000;
 
 // Führt fn (eine komplette Verbindungs-Aktion) bis zu N-mal aus; trennt dazwischen sauber.
@@ -239,6 +239,10 @@ function parseSens25(v) {
   return { temp_k: v.getUint32(1, true), humi_k: v.getUint32(5, true), temp_z: v.getInt16(9, true), humi_z: v.getInt16(11, true) };
 }
 // Wie im Original-Flasher: nur FW < 0x47 hat die Offsets im 0x55-Block (int8, 0.1).
+// Ab FW 0x47 wirkt temp_z/humi_z als Nullpunkt der Sensorformel (z.B. SHT3x: T = 175*raw/65535 - 45).
+// Angezeigt wird die Abweichung zum üblichen Standard-Nullpunkt (Heuristik über den Faktor k); unbekannt -> Rohwert.
+const nomZT = k => ({ 17500: -4500, 20000: -5000 })[k] ?? 0;   // in 0.01 °C
+const nomZH = k => ({ 10000: 0, 12500: -600 })[k] ?? 0;        // in 0.01 %
 // Ab 0x47 (0x47-0x50 ungenutzt, >0x50 anders belegt) -> Offsets über 0x25 (Sensor-Config temp_z/humi_z, 0.01 Einheiten)
 const useSensCfg = ver => ver >= 0x47;
 
@@ -255,7 +259,7 @@ async function readDevice(e, n) {
       e.ver = c.ver; e.cfg = c;
       if (useSensCfg(c.ver)) {
         const sc = parseSens25(await s.cmd([0x25], 0x25, 16));
-        e.sens = sc; e.offT = sc.temp_z / 100; e.offH = sc.humi_z / 100;
+        e.sens = sc; e.offT = (sc.temp_z - nomZT(sc.temp_k)) / 100; e.offH = (sc.humi_z - nomZH(sc.humi_k)) / 100;
       } else {
         e.sens = null; e.offT = c.temp_offset / 10; e.offH = c.humi_offset / 10;
       }
@@ -287,7 +291,7 @@ async function writeOffsets(e, dT, dH, ctx = {}) {
       const u32 = x => [x & 0xff, (x >> 8) & 0xff, (x >> 16) & 0xff, (x >>> 24) & 0xff];
       const blk = [0x25, ...u32(sc.temp_k), ...u32(sc.humi_k), tz & 0xff, (tz >> 8) & 0xff, hz & 0xff, (hz >> 8) & 0xff];
       await s.chr.writeValue(new Uint8Array(blk));
-      e.newT = tz / 100; e.newH = hz / 100;
+      e.newT = (tz - nomZT(sc.temp_k)) / 100; e.newH = (hz - nomZH(sc.humi_k)) / 100;
       await sleep(300);
       const chk = parseSens25(await s.cmd([0x25], 0x25, 16));
       if (chk.temp_z !== tz || chk.humi_z !== hz) throw new Error(`Read-back abweichend (T ${chk.temp_z}/${tz}, H ${chk.humi_z}/${hz})`);
