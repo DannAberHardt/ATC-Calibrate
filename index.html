@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ATC Thermometer Kalibrierung</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:1000px;margin:1.5em auto;padding:0 1em;color:#222}
+  h1{font-size:1.4em}
+  button{padding:.5em 1em;margin:.2em;cursor:pointer;font-size:1em}
+  button:disabled{opacity:.5;cursor:default}
+  table{border-collapse:collapse;width:100%;margin:1em 0}
+  th,td{border:1px solid #ccc;padding:.4em .6em;text-align:right}
+  th:first-child,td:first-child{text-align:left}
+  .ok{color:#080}.err{color:#b00}.warn{color:#a60}
+  #log{background:#111;color:#ddd;font:12px monospace;padding:.5em;height:220px;overflow:auto;white-space:pre-wrap}
+  .box{background:#f4f6f8;padding:.7em 1em;border-radius:6px;margin:.6em 0}
+</style>
+</head>
+<body>
+<h1>ATC_* Thermometer: Messen &amp; Offsets angleichen</h1>
+<div class="box">
+  <b>Ablauf:</b>
+  1. Alle ATC_*-Geräte hinzufügen (Browser-Dialog, ein Klick pro Gerät, einmalig).
+  2. <b>Runde 1</b> verbindet nacheinander, liest Temperatur/Luftfeuchte und berechnet den Durchschnitt.
+  3. <b>Runde 2</b> verbindet erneut und setzt je Gerät den Offset so, dass es den Durchschnitt anzeigt.
+  4. <b>Prüfen</b> liest nochmals aus.
+  <br><small>Chrome/Edge nötig (Web Bluetooth), über https oder localhost. Alle Geräte sollten beim Messen am selben Ort liegen und sich vorher angeglichen haben.</small>
+</div>
+<div>
+  <button id="bAdd">Gerät hinzufügen (ATC_*)</button>
+  <button id="bScan">Bekannte Geräte laden</button>
+  <button id="bR1" disabled>Runde 1: Messen &amp; Durchschnitt</button>
+  <button id="bR2" disabled>Runde 2: Offsets setzen</button>
+  <button id="bR3" disabled>Prüfen</button>
+</div>
+<div>
+  Namensfilter: <input id="prefix" value="ATC_" size="8">
+  &nbsp; Messungen pro Gerät: <input id="nmeas" type="number" min="1" max="10" value="1" style="width:3em">
+  <br>
+  Verbindungsversuche: <input id="retries" type="number" min="1" max="20" value="3" style="width:3.5em">
+  &nbsp; Verbindungs-Timeout (s): <input id="ctimeout" type="number" min="3" max="120" value="15" style="width:3.5em">
+  &nbsp; Antwort-Timeout (s): <input id="rtimeout" type="number" min="2" max="120" value="8" style="width:3.5em">
+  &nbsp; Pause zwischen Versuchen (s): <input id="pause" type="number" min="0" max="30" value="1.5" step="0.5" style="width:3.5em">
+  <label><input type="checkbox" id="doTemp" checked> Temperatur</label>
+  <label><input type="checkbox" id="doHumi" checked> Luftfeuchte</label>
+</div>
+<table>
+  <thead><tr><th>Gerät</th><th>FW</th><th>Temp °C</th><th>Feuchte %</th><th>Offset T (aktuell)</th><th>Offset H (aktuell)</th><th>Neuer Offset T</th><th>Neuer Offset H</th><th>Status</th></tr></thead>
+  <tbody id="rows"></tbody>
+  <tfoot><tr><th>Durchschnitt</th><th></th><th id="avgT">–</th><th id="avgH">–</th><th colspan="5"></th></tr></tfoot>
+</table>
+<div id="log"></div>
+
+<script>
+'use strict';
+const SVC = '00001f10-0000-1000-8000-00805f9b34fb';
+const CHR = '00001f1f-0000-1000-8000-00805f9b34fb';
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const devices = new Map(); // id -> {dev, name, ver, cfgRaw, t, h, offT, offH, newT, newH, status, route}
+let avg = null;
+let busy = false;
+
+function log(s, cls) {
+  const d = document.createElement('div');
+  if (cls) d.className = cls;
+  d.textContent = new Date().toLocaleTimeString() + '  ' + s;
+  $('log').appendChild(d); $('log').scrollTop = 1e9;
+}
+const hex2 = n => (n & 0xff).toString(16).padStart(2, '0');
+const f = (v, d = 2) => (v == null || isNaN(v)) ? '–' : v.toFixed(d);
+
+function render() {
+  const tb = $('rows'); tb.innerHTML = '';
+  for (const e of devices.values()) {
+    const tr = document.createElement('tr');
+    const cells = [e.name, e.ver != null ? (e.ver >> 4) + '.' + (e.ver & 15) : '–', f(e.t), f(e.h),
+      f(e.offT, 2), f(e.offH, 2), f(e.newT, 2), f(e.newH, 2), e.status || ''];
+    cells.forEach((c, i) => {
+      const td = document.createElement('td'); td.textContent = c;
+      if (i === 8) td.className = /Fehler/.test(c) ? 'err' : /ok|OK/.test(c) ? 'ok' : '';
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  }
+  $('avgT').textContent = avg ? f(avg.t) : '–';
+  $('avgH').textContent = avg ? f(avg.h) : '–';
+  const n = devices.size;
+  $('bR1').disabled = busy || n < 2;
+  $('bR2').disabled = busy || !avg;
+  $('bR3').disabled = busy || n < 2;
+}
+
+function addDevice(dev) {
+  if (!dev.name || !dev.name.startsWith($('prefix').value || '')) return false;
+  if (devices.has(dev.id)) return false;
+  devices.set(dev.id, { dev, name: dev.name, status: 'bereit' });
+  log('Gerät hinzugefügt: ' + dev.name);
+  return true;
+}
+
+$('bAdd').onclick = async () => {
+  try {
+    const prefix = $('prefix').value || 'ATC_';
+    const dev = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: prefix }], optionalServices: [SVC, 0x1f10, 0x180a]
+    });
+    if (!addDevice(dev)) log('Gerät schon in der Liste: ' + dev.name, 'warn');
+    render();
+  } catch (e) { log('Hinzufügen: ' + e.message, 'err'); }
+};
+
+$('bScan').onclick = async () => {
+  if (!navigator.bluetooth.getDevices) { log('getDevices() nicht verfügbar – Geräte einzeln hinzufügen.', 'warn'); return; }
+  const list = await navigator.bluetooth.getDevices();
+  let n = 0; list.forEach(d => { if (addDevice(d)) n++; });
+  log(n + ' bereits erlaubte Geräte geladen.');
+  render();
+};
+
+// ---- GATT -------------------------------------------------------------
+// Verbindet, startet Notifications und liefert Hilfsfunktionen zum Senden/Warten.
+const num = (id, def, min, max) => { const v = parseFloat($(id).value); return isNaN(v) ? def : Math.min(max, Math.max(min, v)); };
+const setRetries = () => Math.round(num('retries', 3, 1, 20));
+const setConnTimeout = () => num('ctimeout', 15, 3, 120) * 1000;
+const setRespTimeout = () => num('rtimeout', 8, 2, 120) * 1000;
+const setPause = () => num('pause', 1.5, 0, 30) * 1000;
+
+// Führt fn (eine komplette Verbindungs-Aktion) bis zu N-mal aus; trennt dazwischen sauber.
+async function withRetry(e, label, fn) {
+  const n = setRetries();
+  let last;
+  for (let i = 1; i <= n; i++) {
+    try { e.status = i > 1 ? `${label} (Versuch ${i}/${n})…` : label + '…'; render(); return await fn(i); }
+    catch (err) {
+      last = err;
+      try { e.dev.gatt.disconnect(); } catch (_) {}
+      log(`${e.name}: ${err.message} (Versuch ${i}/${n})`, i < n ? 'warn' : 'err');
+      if (i < n) await sleep(setPause());
+    }
+  }
+  throw last;
+}
+
+async function openSession(e) {
+  const dev = e.dev;
+  let timer;
+  const server = await Promise.race([
+    dev.gatt.connect(),
+    new Promise((_, rej) => { timer = setTimeout(() => { try { dev.gatt.disconnect(); } catch (_) {} rej(new Error('Verbindungs-Timeout')); }, setConnTimeout()); })
+  ]).finally(() => clearTimeout(timer));
+  const svc = await server.getPrimaryService(SVC);
+  const chr = await svc.getCharacteristic(CHR);
+  const waiters = [];
+  const handler = ev => {
+    const v = ev.target.value;
+    for (const w of waiters.slice()) if (w.test(v)) { waiters.splice(waiters.indexOf(w), 1); w.resolve(v); }
+  };
+  chr.addEventListener('characteristicvaluechanged', handler);
+  await chr.startNotifications();
+  const waitFor = (id, minLen, timeout = setRespTimeout()) => new Promise((resolve, reject) => {
+    const w = { test: v => v.byteLength > minLen && v.getUint8(0) === id, resolve };
+    waiters.push(w);
+    setTimeout(() => { const i = waiters.indexOf(w); if (i >= 0) { waiters.splice(i, 1); reject(new Error('Timeout Antwort 0x' + hex2(id))); } }, timeout);
+  });
+  return {
+    chr, waitFor,
+    async cmd(bytes, id, minLen) {
+      const p = waitFor(id, minLen);
+      await chr.writeValue(new Uint8Array(bytes));
+      return p;
+    },
+    close() { try { chr.removeEventListener('characteristicvaluechanged', handler); } catch (_) {} try { dev.gatt.disconnect(); } catch (_) {} }
+  };
+}
+
+function parseCfg55(v) { // Antwort auf 0x55
+  const len = v.byteLength - 1;
+  const c = { raw: new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)) };
+  c.ver = v.getUint8(1); c.flg = v.getUint8(2); c.flg2 = v.getUint8(3);
+  c.temp_offset = v.getInt8(4); c.humi_offset = v.getInt8(5);
+  c.adv = v.getUint8(6); c.meas = v.getUint8(7); c.tx = v.getUint8(8); c.lat = v.getUint8(9);
+  c.lcd_tint = len >= 10 ? v.getUint8(10) : 55;
+  c.hver = len >= 11 ? v.getUint8(11) : 0x80;
+  if (len >= 11 && c.ver < 0x36) c.hver &= 0x87;
+  c.av_meas_mem = len >= 12 ? v.getUint8(12) : 0;
+  c.len = len;
+  return c;
+}
+function parseMeas33(v) {
+  return { vbat: v.getUint16(1, true), t: v.getInt16(3, true) / 100, h: v.getUint16(5, true) / 100 };
+}
+function parseSens25(v) {
+  return { temp_k: v.getUint32(1, true), humi_k: v.getUint32(5, true), temp_z: v.getInt16(9, true), humi_z: v.getInt16(11, true) };
+}
+// Wie im Original-Flasher: nur FW < 0x47 hat die Offsets im 0x55-Block (int8, 0.1).
+// Ab 0x47 (0x47-0x50 ungenutzt, >0x50 anders belegt) -> Offsets über 0x25 (Sensor-Config temp_z/humi_z, 0.01 Einheiten)
+const useSensCfg = ver => ver >= 0x47;
+
+async function readDevice(e, n) {
+  const s = await openSession(e);
+  try {
+    const c = parseCfg55(await s.cmd([0x55], 0x55, 8));
+    e.ver = c.ver; e.cfg = c;
+    if (useSensCfg(c.ver)) {
+      const sc = parseSens25(await s.cmd([0x25], 0x25, 16));
+      e.sens = sc; e.offT = sc.temp_z / 100; e.offH = sc.humi_z / 100;
+    } else {
+      e.sens = null; e.offT = c.temp_offset / 10; e.offH = c.humi_offset / 10;
+    }
+    // Messwerte: 0x33 abonniert die Messungen; mehrere Werte mitteln
+    const ts = [], hs = [];
+    const first = s.waitFor(0x33, 6);
+    await s.chr.writeValue(new Uint8Array([0x33, 0xC8]));
+    let m = parseMeas33(await first); ts.push(m.t); hs.push(m.h); e.vbat = m.vbat;
+    for (let i = 1; i < n; i++) {
+      m = parseMeas33(await s.waitFor(0x33, 6, Math.max(20000, setRespTimeout()))); ts.push(m.t); hs.push(m.h);
+    }
+    e.t = ts.reduce((a, b) => a + b, 0) / ts.length;
+    e.h = hs.reduce((a, b) => a + b, 0) / hs.length;
+  } finally { s.close(); }
+}
+
+async function writeOffsets(e, dT, dH, ctx = {}) {
+  // Erneut verbinden, aktuelle Config frisch lesen (read-modify-write), Offset-Differenz aufaddieren
+  const s = await openSession(e);
+  try {
+    const c = parseCfg55(await s.cmd([0x55], 0x55, 8));
+    if (useSensCfg(c.ver)) {
+      const sc = parseSens25(await s.cmd([0x25], 0x25, 16));
+      if (ctx.tz == null) { ctx.tz = sc.temp_z; ctx.hz = sc.humi_z; } // Basis nur beim 1. Versuch -> Wiederholung addiert nicht doppelt
+      const tz = Math.max(-32768, Math.min(32767, ctx.tz + Math.round(dT * 100)));
+      const hz = Math.max(-32768, Math.min(32767, ctx.hz + Math.round(dH * 100)));
+      const u32 = x => [x & 0xff, (x >> 8) & 0xff, (x >> 16) & 0xff, (x >>> 24) & 0xff];
+      const blk = [0x25, ...u32(sc.temp_k), ...u32(sc.humi_k), tz & 0xff, (tz >> 8) & 0xff, hz & 0xff, (hz >> 8) & 0xff];
+      await s.chr.writeValue(new Uint8Array(blk));
+      e.newT = tz / 100; e.newH = hz / 100;
+      await sleep(300);
+      const chk = parseSens25(await s.cmd([0x25], 0x25, 16));
+      if (chk.temp_z !== tz || chk.humi_z !== hz) throw new Error(`Read-back abweichend (T ${chk.temp_z}/${tz}, H ${chk.humi_z}/${hz})`);
+    } else {
+      const clamp = x => Math.max(-127, Math.min(127, x));
+      if (ctx.to == null) { ctx.to = c.temp_offset; ctx.ho = c.humi_offset; }
+      const to = clamp(ctx.to + Math.round(dT * 10));
+      const ho = clamp(ctx.ho + Math.round(dH * 10));
+      const blk = [0x55, c.flg, c.flg2, to & 0xff, ho & 0xff, c.adv, c.meas, c.tx, c.lat, c.lcd_tint];
+      if (c.ver >= 0x20 || c.len >= 11) blk.push(c.hver, c.av_meas_mem);
+      await s.chr.writeValue(new Uint8Array(blk));
+      e.newT = to / 10; e.newH = ho / 10;
+      await sleep(300);
+      const chk = parseCfg55(await s.cmd([0x55], 0x55, 8));
+      if (chk.temp_offset !== to || chk.humi_offset !== ho) throw new Error(`Read-back abweichend (T ${chk.temp_offset}/${to}, H ${chk.humi_offset}/${ho})`);
+      if (Math.abs(ctx.to + Math.round(dT * 10)) > 127 || Math.abs(ctx.ho + Math.round(dH * 10)) > 127)
+        log(e.name + ': Offset am Limit (±12.7) begrenzt!', 'warn');
+    }
+    await sleep(500); // Firmware speichert Config selbst
+  } finally { s.close(); }
+}
+
+async function runRound(fn, label) {
+  if (busy) return;
+  busy = true; render();
+  try { await fn(); } catch (err) { log(label + ': ' + err.message, 'err'); }
+  busy = false; render();
+}
+
+$('bR1').onclick = () => runRound(async () => {
+  avg = null; const n = +$('nmeas').value || 1;
+  log('--- Runde 1: Messen ---');
+  for (const e of devices.values()) {
+    e.status = 'liest…'; e.newT = e.newH = null; render();
+    try { await withRetry(e, 'liest', () => readDevice(e, n)); e.status = 'OK'; log(`${e.name}: ${f(e.t)} °C, ${f(e.h)} %  (Offset T ${f(e.offT, 1)}, H ${f(e.offH, 1)})`, 'ok'); }
+    catch (err) { e.t = e.h = null; e.status = 'Fehler: ' + err.message; log(e.name + ': ' + err.message, 'err'); }
+    render(); await sleep(500);
+  }
+  const ok = [...devices.values()].filter(e => e.t != null);
+  if (ok.length < 2) { log('Weniger als 2 Geräte gelesen – kein Durchschnitt.', 'err'); return; }
+  avg = { t: ok.reduce((a, e) => a + e.t, 0) / ok.length, h: ok.reduce((a, e) => a + e.h, 0) / ok.length };
+  for (const e of ok) { e.dT = avg.t - e.t; e.dH = avg.h - e.h; }
+  log(`Durchschnitt (${ok.length} Geräte): ${f(avg.t)} °C, ${f(avg.h)} %`, 'ok');
+}, 'Runde 1');
+
+$('bR2').onclick = () => runRound(async () => {
+  log('--- Runde 2: Offsets setzen ---');
+  const doT = $('doTemp').checked, doH = $('doHumi').checked;
+  for (const e of devices.values()) {
+    if (e.t == null) continue;
+    e.status = 'schreibt…'; render();
+    try {
+      const ctx = {};
+      await withRetry(e, 'schreibt', () => writeOffsets(e, doT ? e.dT : 0, doH ? e.dH : 0, ctx));
+      e.status = 'Offset gesetzt (OK)';
+      log(`${e.name}: Δ ${f(e.dT)} °C / ${f(e.dH)} % → Offset T ${f(e.newT, 2)}, H ${f(e.newH, 2)}`, 'ok');
+    } catch (err) { e.status = 'Fehler: ' + err.message; log(e.name + ': ' + err.message, 'err'); }
+    render(); await sleep(500);
+  }
+  log('Fertig. Mit „Prüfen" kontrollieren (Geräte messen nur alle paar Sekunden – ggf. kurz warten).');
+}, 'Runde 2');
+
+$('bR3').onclick = () => runRound(async () => {
+  log('--- Prüfen ---');
+  const n = +$('nmeas').value || 1;
+  for (const e of devices.values()) {
+    e.status = 'liest…'; render();
+    try { await withRetry(e, 'liest', () => readDevice(e, n)); e.status = 'OK'; log(`${e.name}: ${f(e.t)} °C, ${f(e.h)} %`, 'ok'); }
+    catch (err) { e.status = 'Fehler: ' + err.message; log(e.name + ': ' + err.message, 'err'); }
+    render(); await sleep(500);
+  }
+  const ok = [...devices.values()].filter(e => e.t != null);
+  if (ok.length) {
+    const ts = ok.map(e => e.t), hs = ok.map(e => e.h);
+    log(`Spreizung: Temp ${f(Math.max(...ts) - Math.min(...ts))} °C, Feuchte ${f(Math.max(...hs) - Math.min(...hs))} %`, 'ok');
+  }
+}, 'Prüfen');
+
+if (!navigator.bluetooth) log('Web Bluetooth nicht verfügbar – Chrome/Edge über https oder localhost verwenden.', 'err');
+render();
+</script>
+</body>
+</html>
