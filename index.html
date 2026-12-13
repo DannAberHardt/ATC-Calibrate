@@ -39,19 +39,38 @@
   Namensfilter: <input id="prefix" value="ATC_" size="8">
   &nbsp; Messungen pro Gerät: <input id="nmeas" type="number" min="1" max="10" value="1" style="width:3em">
   <br>
-  Verbindungsversuche: <input id="retries" type="number" min="1" max="20" value="3" style="width:3.5em">
+  Verbindungsversuche: <input id="retries" type="number" min="1" max="20" value="8" style="width:3.5em">
   &nbsp; Verbindungs-Timeout (s): <input id="ctimeout" type="number" min="3" max="120" value="15" style="width:3.5em">
   &nbsp; Antwort-Timeout (s): <input id="rtimeout" type="number" min="2" max="120" value="15" style="width:3.5em">
   &nbsp; Pause zwischen Versuchen (s): <input id="pause" type="number" min="0" max="30" value="3" step="0.5" style="width:3.5em">
   &nbsp; Pause zwischen Geräten (s): <input id="dpause" type="number" min="0" max="30" value="2" step="0.5" style="width:3.5em">
   <label><input type="checkbox" id="doTemp" checked> Temperatur</label>
   <label><input type="checkbox" id="doHumi" checked> Luftfeuchte</label>
+  <label title="Wartet vor jedem Verbinden auf ein Werbepaket des Geräts und verbindet sofort danach (hilft bei langem Advertising-Intervall). Fällt automatisch auf normales Verbinden zurück, wenn der Browser es nicht erlaubt."><input type="checkbox" id="advwait" checked> Auf Werbepaket warten</label>
   <label title="Zeigt alle vom Gerät empfangenen Rohdaten im Log"><input type="checkbox" id="dbg" checked> Debug-Log</label>
 </div>
+<div class="box" style="margin-top:.6em">
+  <b>Optionen für viele Geräte</b> (wenn sich die Umgebung während der Messung ändert oder das Verbinden schwierig ist)<br>
+  <label title="Zeigt die Messzeit pro Gerät und warnt, wenn der Messzeitraum zu lang ist."><input type="checkbox" id="tstamp" checked> Messzeit &amp; Warnung bei Messzeitraum über</label>
+  <input id="maxspread" type="number" min="1" max="120" value="5" style="width:3.5em"> min
+  <br>
+  <label title="Das erste Gerät wird am Ende von Runde 1 nochmals gelesen. Aus der Änderung wird die Drift berechnet und alle Werte werden auf den Zeitpunkt der ersten Messung umgerechnet."><input type="checkbox" id="drift"> Drift-Korrektur über Referenz-Gerät (erstes Gerät wird am Ende nochmals gelesen)</label>
+  <hr style="border:0;border-top:1px solid #ccd">
+  <label title="Setzt vor Runde 1 auf allen Geräten das Advertising- und Mess-Intervall herunter: schnelleres Verbinden, frischere Messwerte. Die Originalwerte werden im Browser gespeichert und können wiederhergestellt werden. Achtung: ändert die Config der Thermometer und kostet Batterie, solange aktiv."><input type="checkbox" id="fastmode"> Kalibriermodus (schnelles Advertising &amp; Messen)</label>
+  Advertising <input id="fastadv" type="number" min="0.25" max="10" step="0.25" value="1" style="width:3.5em"> s,
+  Mess-Intervall <input id="fastmeas" type="number" min="1" max="20" value="2" style="width:3em"> × Advertising
+  <button id="bRestore" disabled>Originalwerte wiederherstellen</button> <span id="fastinfo"></span>
+  <hr style="border:0;border-top:1px solid #ccd">
+  <b>Intervalle für alle Geräte einheitlich setzen:</b>
+  Advertising <input id="setadv" type="number" min="62.5" max="15937.5" step="62.5" value="5000" style="width:5em"> ms,
+  Mess-Intervall <input id="setmeas" type="number" min="1" max="255" value="25" style="width:3.5em"> × Advertising
+  <span id="setinfo"></span>
+  <button id="bSetAll" disabled title="Schreibt diese Werte dauerhaft in die Config aller Geräte in der Liste. Gespeicherte Originalwerte des Kalibriermodus werden dabei verworfen.">Auf alle Geräte anwenden</button>
+</div>
 <table>
-  <thead><tr><th>Gerät</th><th>FW</th><th>Temp °C</th><th>Feuchte %</th><th>Offset T (aktuell)</th><th>Offset H (aktuell)</th><th>Neuer Offset T</th><th>Neuer Offset H</th><th>Status</th></tr></thead>
+  <thead><tr><th>Gerät</th><th>FW</th><th>Temp °C</th><th>Feuchte %</th><th>Messzeit</th><th>Offset T (aktuell)</th><th>Offset H (aktuell)</th><th>Neuer Offset T</th><th>Neuer Offset H</th><th>Status</th></tr></thead>
   <tbody id="rows"></tbody>
-  <tfoot><tr><th>Durchschnitt</th><th></th><th id="avgT">–</th><th id="avgH">–</th><th colspan="5"></th></tr></tfoot>
+  <tfoot><tr><th>Durchschnitt</th><th></th><th id="avgT">–</th><th id="avgH">–</th><th colspan="6"></th></tr></tfoot>
 </table>
 <div style="margin:.3em 0"><button id="bCopy">Log kopieren</button></div>
 <div id="log"></div>
@@ -92,11 +111,11 @@ function render() {
   const tb = $('rows'); tb.innerHTML = '';
   for (const e of devices.values()) {
     const tr = document.createElement('tr');
-    const cells = [e.name, e.ver != null ? (e.ver >> 4) + '.' + (e.ver & 15) : '–', f(e.t), f(e.h),
+    const cells = [e.name, e.ver != null ? (e.ver >> 4) + '.' + (e.ver & 15) : '–', f(e.t), f(e.h), e.tm ? new Date(e.tm).toLocaleTimeString() : '–',
       f(e.offT, 2), f(e.offH, 2), f(e.newT, 2), f(e.newH, 2), e.status || ''];
     cells.forEach((c, i) => {
       const td = document.createElement('td'); td.textContent = c;
-      if (i === 8) td.className = /Fehler/.test(c) ? 'err' : /ok|OK/.test(c) ? 'ok' : '';
+      if (i === 9) td.className = /Fehler/.test(c) ? 'err' : /ok|OK/.test(c) ? 'ok' : '';
       tr.appendChild(td);
     });
     tb.appendChild(tr);
@@ -108,6 +127,9 @@ function render() {
   $('bR2').disabled = busy || !avg;
   $('bR3').disabled = busy || n < 1;
   $('bAbort').disabled = !busy || aborted;
+  updateFastInfo();
+  updateSetInfo();
+  $('bSetAll').disabled = busy || n < 1;
 }
 
 function addDevice(dev) {
@@ -140,7 +162,7 @@ $('bScan').onclick = async () => {
 // ---- GATT -------------------------------------------------------------
 // Verbindet, startet Notifications und liefert Hilfsfunktionen zum Senden/Warten.
 const num = (id, def, min, max) => { const v = parseFloat($(id).value); return isNaN(v) ? def : Math.min(max, Math.max(min, v)); };
-const setRetries = () => Math.round(num('retries', 3, 1, 20));
+const setRetries = () => Math.round(num('retries', 8, 1, 20));
 const setConnTimeout = () => num('ctimeout', 15, 3, 120) * 1000;
 const setRespTimeout = () => num('rtimeout', 15, 2, 120) * 1000;
 const setPause = () => num('pause', 3, 0, 30) * 1000;
@@ -163,6 +185,37 @@ async function withRetry(e, label, fn) {
   throw last;
 }
 
+let advWarned = false;
+// Wartet (max. timeoutMs) auf ein Werbepaket des Geräts. true = empfangen, false = Timeout/nicht möglich, 'abort' = abgebrochen.
+function waitAdvert(e, timeoutMs) {
+  const dev = e.dev;
+  if (typeof dev.watchAdvertisements !== 'function') {
+    if (!advWarned) { advWarned = true; log('Auf Werbepaket warten: vom Browser nicht unterstützt – verbinde direkt.', 'warn'); }
+    return Promise.resolve(false);
+  }
+  return new Promise(resolve => {
+    const ac = new AbortController();
+    let done = false, t;
+    const finish = r => {
+      if (done) return; done = true;
+      clearTimeout(t); abortHooks.delete(hook);
+      try { dev.removeEventListener('advertisementreceived', onAdv); } catch (_) {}
+      try { ac.abort(); } catch (_) {}
+      resolve(r);
+    };
+    const onAdv = ev => { if ($('dbg').checked) log(`${e.name}: Werbepaket empfangen${ev && ev.rssi != null ? ' (RSSI ' + ev.rssi + ' dBm)' : ''}`); finish(true); };
+    const hook = () => finish('abort');
+    abortHooks.add(hook);
+    t = setTimeout(() => { if ($('dbg').checked) log(`${e.name}: kein Werbepaket in ${Math.round(timeoutMs / 1000)} s – verbinde trotzdem`, 'warn'); finish(false); }, timeoutMs);
+    dev.addEventListener('advertisementreceived', onAdv);
+    Promise.resolve().then(() => dev.watchAdvertisements({ signal: ac.signal })).catch(err => {
+      if (done) return; // schon fertig (Werbepaket/Timeout/Abbruch) – das Abbrechen des Scans ist kein Fehler
+      if (!advWarned) { advWarned = true; log('Auf Werbepaket warten nicht möglich (' + (err && err.message || err) + ') – verbinde direkt.', 'warn'); }
+      finish(false);
+    });
+  });
+}
+
 async function openSession(e) {
   const dev = e.dev;
   if (aborted) throw new AbortError();
@@ -176,6 +229,10 @@ async function openSession(e) {
   abortHooks.add(abortHook);
   let server;
   try {
+    if ($('advwait').checked) {
+      const r = await waitAdvert(e, setConnTimeout());
+      if (r === 'abort' || aborted) throw new AbortError();
+    }
     server = await Promise.race([
       dev.gatt.connect(),
       new Promise((_, rej) => { timer = setTimeout(() => { try { dev.gatt.disconnect(); } catch (_) {} rej(new Error('Verbindungs-Timeout')); }, setConnTimeout()); }),
@@ -183,6 +240,7 @@ async function openSession(e) {
     ]);
   } catch (err) { abortHooks.delete(abortHook); throw err; }
   finally { clearTimeout(timer); rejectAbort = null; }
+  try {
   const svc = await server.getPrimaryService(SVC);
   const chr = await svc.getCharacteristic(CHR);
   const handler = ev => {
@@ -206,17 +264,30 @@ async function openSession(e) {
   await chr.writeValue(new Uint8Array([0x33, 0xC8]));
   return {
     chr, waitFor, initRead, measP,
+    // Abfrage-Kommando; kommt keine Antwort, wird es in derselben Verbindung bis zu 2x wiederholt
+    // (bei den Geräten wurde das erste Kommando nach dem Verbinden mehrfach nicht beantwortet)
     async cmd(bytes, id, minLen) {
-      const p = waitFor(id, minLen);
-      await chr.writeValue(new Uint8Array(bytes));
-      return p;
+      let lastErr;
+      for (let i = 0; i < 3; i++) {
+        const p = waitFor(id, minLen, firstSlice(i));
+        p.catch(() => {});
+        await chr.writeValue(new Uint8Array(bytes));
+        try { return await p; }
+        catch (err) {
+          if (aborted || err instanceof AbortError) throw err;
+          lastErr = err;
+          if (i < 2 && $('dbg').checked) log(`${e.name}: keine Antwort auf 0x${hex2(bytes[0])}, sende erneut (${i + 1}/2)`, 'warn');
+        }
+      }
+      throw lastErr;
     },
     close() { abortHooks.delete(abortHook); try { chr.removeEventListener('characteristicvaluechanged', handler); } catch (_) {} try { dev.gatt.disconnect(); } catch (_) {} }
   };
+  } catch (err) { abortHooks.delete(abortHook); try { dev.gatt.disconnect(); } catch (_) {} throw err; }
 }
 
 // Erste Messung: Antwortfenster in 3 Teile; kommt nichts, wird [0x33,0xC8] innerhalb derselben Verbindung erneut gesendet
-const firstSlice = (i = 0) => i < 2 ? Math.min(2500, setRespTimeout()) : Math.max(2500, setRespTimeout() - 5000);
+const firstSlice = (i = 0) => i < 2 ? Math.min(2500, setRespTimeout()) : Math.max(Math.min(2500, setRespTimeout()), setRespTimeout() - 5000);
 async function firstMeasurement(e, s) {
   let lastErr;
   for (let i = 0; i < 3; i++) {
@@ -270,7 +341,7 @@ async function readDevice(e, n) {
     // 1) Messwert (wie Original-Flasher)
     const ts = [], hs = [];
     let m = await firstMeasurement(e, s); ts.push(m.t); hs.push(m.h); e.vbat = m.vbat;
-    e.t = m.t; e.h = m.h;
+    e.t = m.t; e.h = m.h; e.tm = Date.now();
     // 2) Config/Offsets: optional - ohne sie gibt es trotzdem Messwerte (Runde 2 braucht sie aber)
     try {
       const c = await getCfg(s);
@@ -332,12 +403,172 @@ async function writeOffsets(e, dT, dH, ctx = {}) {
   } finally { s.close(); }
 }
 
-async function runRound(fn, label) {
+const maxAge = e => e.cfg ? Math.round(e.cfg.adv * 62.5 * e.cfg.meas / 1000) : null; // längstes Alter eines Messwerts in s (Mess-Intervall)
+
+// Punkt 3: Referenz-Gerät erneut lesen, Drift berechnen, alle Werte auf den Zeitpunkt der ersten Referenz-Messung umrechnen
+async function driftCorrect(ok, n) {
+  const ref = ok[0];
+  const r1 = { t: ref.t, h: ref.h, tm: ref.tm }, st1 = ref.status;
+  log(`Drift-Korrektur: lese Referenz ${ref.name} erneut…`);
+  try { await withRetry(ref, 'liest (Referenz)', () => readDevice(ref, n)); }
+  catch (err) {
+    Object.assign(ref, r1, { status: st1 });
+    if (aborted || err instanceof AbortError) throw err;
+    log('Drift-Korrektur übersprungen: Referenz nicht erneut lesbar.', 'warn'); return false;
+  }
+  const r2 = { t: ref.t, h: ref.h, tm: ref.tm };
+  Object.assign(ref, r1, { status: st1 }); // Tabelle zeigt den ersten Wert
+  const dtMin = (r2.tm - r1.tm) / 60000;
+  if (dtMin < 0.1) { log('Drift-Korrektur übersprungen: Zeit zwischen den Referenz-Messungen zu kurz.', 'warn'); return false; }
+  const age = maxAge(ref);
+  if (age != null && dtMin * 60 < age) log(`Hinweis: Referenz-Abstand (${Math.round(dtMin * 60)} s) kürzer als das Mess-Intervall (${age} s) – Drift evtl. nicht messbar.`, 'warn');
+  const rT = (r2.t - r1.t) / dtMin, rH = (r2.h - r1.h) / dtMin;
+  for (const e of ok) {
+    const dm = (e.tm - r1.tm) / 60000;
+    e.tc = e.t - rT * dm; e.hc = e.h - rH * dm;
+  }
+  log(`Drift (${ref.name}, ${f(dtMin, 1)} min): ${f(r2.t - r1.t, 2)} °C, ${f(r2.h - r1.h, 2)} % → ${f(rT * 60, 2)} °C/h, ${f(rH * 60, 2)} %/h; Werte auf ${new Date(r1.tm).toLocaleTimeString()} umgerechnet.`, 'ok');
+  if (Math.abs(r2.t - r1.t) > 1 || Math.abs(r2.h - r1.h) > 5) log('Umgebung war sehr instabil – Ergebnis unsicher, besser Geräte erst akklimatisieren lassen.', 'warn');
+  return true;
+}
+
+// ---- Intervalle für alle Geräte einheitlich setzen (Standard 5000 ms / ×25) ----
+const setTarget = () => ({ adv: clampInt(num('setadv', 5000, 62.5, 15937.5) / 62.5, 1, 255), meas: clampInt(num('setmeas', 25, 1, 255), 1, 255) });
+function updateSetInfo() {
+  const w = setTarget();
+  $('setinfo').textContent = `(= Einheit ${w.adv} × 62,5 ms = ${w.adv * 62.5} ms; Messung etwa alle ${Math.round(w.adv * 62.5 * w.meas / 1000)} s)`;
+}
+
+// ---- Punkt 4: Kalibriermodus (schnelles Advertising/Messen), Originalwerte im Browser gespeichert ----
+const LS_KEY = 'atcCalibOrig';
+let memOrig = {};
+const loadOrig = () => {
+  let o; try { o = JSON.parse(localStorage.getItem(LS_KEY) || '{}'); } catch (_) { o = memOrig; }
+  const ok = {};
+  for (const [id, v] of Object.entries(o || {})) if (v && Number.isInteger(v.adv) && Number.isInteger(v.meas) && v.adv >= 1 && v.adv <= 255 && v.meas >= 1 && v.meas <= 255) ok[id] = v;
+  return ok;
+};
+const saveOrig = o => { memOrig = o; try { localStorage.setItem(LS_KEY, JSON.stringify(o)); } catch (_) {} };
+const clampInt = (v, lo, hi) => Math.max(lo, Math.min(hi, Math.round(v)));
+const fastTarget = () => ({ adv: clampInt(num('fastadv', 1, 0.25, 10) * 1000 / 62.5, 1, 255), meas: clampInt(num('fastmeas', 2, 1, 20), 1, 255) });
+
+function updateFastInfo() {
+  const n = Object.keys(loadOrig()).length;
+  $('fastinfo').textContent = n ? `⚠ Kalibriermodus aktiv bei ${n} Gerät(en) – danach wiederherstellen (Batterie)!` : '';
+  $('bRestore').disabled = busy || n === 0;
+}
+
+// Setzt Advertising-/Mess-Intervall in der Config (Set-Format wie im Original-Flasher: 0x55 + Config ohne Versions-Byte) und liest zur Kontrolle zurück
+async function writeIntervals(e, s, c, adv, meas) {
+  if (!c.raw || c.raw.length < 12 || c.ver < 0x20) throw new Error('Firmware/Config-Format nicht unterstützt (Version 0x' + hex2(c.ver) + ', ' + (c.raw ? c.raw.length : 0) + ' Bytes)');
+  const blk = [0x55, ...Array.from(c.raw.slice(2, 13))]; // Set-Format: wie die Antwort, aber ohne Versions-Byte, höchstens 12 Bytes
+  blk[5] = adv; blk[6] = meas;
+  await s.chr.writeValue(new Uint8Array(blk));
+  await sleep(500);
+  let chk;
+  try { chk = parseCfg55(await s.cmd([0x55], 0x55, 8)); }
+  catch (err) { if (aborted || err instanceof AbortError) throw err; log(`${e.name}: Intervalle geschrieben, aber nicht verifiziert (${err.message})`, 'warn'); return false; }
+  if (chk.adv !== adv || chk.meas !== meas) throw new Error(`Read-back abweichend (Adv ${chk.adv}/${adv}, Mess ${chk.meas}/${meas})`);
+  return true;
+}
+
+async function applyFast(e) {
+  const want = fastTarget();
+  const s = await openSession(e);
+  try {
+    const c = await getCfg(s);
+    if (c.adv <= want.adv && c.meas <= want.meas) { log(`${e.name}: schon schnell genug (Adv ${c.adv * 62.5} ms, Mess ×${c.meas}) – unverändert`); return; }
+    const orig = loadOrig();
+    if (!orig[e.dev.id]) { orig[e.dev.id] = { name: e.name, adv: c.adv, meas: c.meas }; saveOrig(orig); } // Original zuerst sichern
+    const nadv = Math.min(c.adv, want.adv), nmeas = Math.min(c.meas, want.meas); // nie langsamer machen als aktuell
+    await writeIntervals(e, s, c, nadv, nmeas);
+    log(`${e.name}: Kalibriermodus – Advertising ${c.adv * 62.5} → ${nadv * 62.5} ms, Mess-Intervall ×${c.meas} → ×${nmeas} (Original gespeichert)`, 'ok');
+  } finally { s.close(); }
+}
+
+async function restoreOne(e, o) {
+  const s = await openSession(e);
+  try {
+    const c = await getCfg(s);
+    const verified = await writeIntervals(e, s, c, o.adv, o.meas);
+    if (!verified) throw new Error('Wiederherstellen nicht verifiziert – Original bleibt gespeichert, bitte erneut versuchen');
+    log(`${e.name}: Originalwerte wiederhergestellt (Advertising ${o.adv * 62.5} ms, Mess-Intervall ×${o.meas})`, 'ok');
+  } finally { s.close(); }
+}
+
+async function setIntervalsOne(e, want) {
+  const s = await openSession(e);
+  try {
+    const c = await getCfg(s);
+    if (c.adv === want.adv && c.meas === want.meas) log(`${e.name}: schon Advertising ${c.adv * 62.5} ms, Mess-Intervall ×${c.meas} – unverändert`);
+    else {
+      const verified = await writeIntervals(e, s, c, want.adv, want.meas);
+      if (!verified) throw new Error('Intervalle nicht verifiziert – bitte erneut versuchen');
+      log(`${e.name}: Advertising ${c.adv * 62.5} → ${want.adv * 62.5} ms, Mess-Intervall ×${c.meas} → ×${want.meas}`, 'ok');
+    }
+    const orig = loadOrig();   // gespeicherte Originale des Kalibriermodus sind damit überholt
+    if (orig[e.dev.id]) { delete orig[e.dev.id]; saveOrig(orig); log(`${e.name}: gespeicherte Originalwerte des Kalibriermodus verworfen`); }
+  } finally { s.close(); }
+}
+
+$('bSetAll').onclick = () => runRound(async () => {
+  const want = setTarget();
+  log(`--- Intervalle für alle Geräte setzen: Advertising ${want.adv * 62.5} ms, Mess-Intervall ×${want.meas} (etwa ${Math.round(want.adv * 62.5 * want.meas / 1000)} s) ---`);
+  for (const e of devices.values()) {
+    e.status = 'setzt Intervalle…'; render();
+    try { await withRetry(e, 'setzt Intervalle', () => setIntervalsOne(e, want)); e.status = 'Intervalle gesetzt (OK)'; }
+    catch (err) {
+      if (aborted || err instanceof AbortError) { e.status = 'abgebrochen'; render(); throw err; }
+      e.status = 'Fehler: ' + err.message; log(`${e.name}: ${err.message}`, 'err');
+    }
+    render(); await sleep(setDevPause());
+  }
+}, 'Intervalle setzen');
+
+async function fastPhase() {
+  log('--- Kalibriermodus: Intervalle herunterstellen ---');
+  let n = 0;
+  for (const e of devices.values()) {
+    e.status = 'Kalibriermodus…'; render();
+    try { await withRetry(e, 'Kalibriermodus', () => applyFast(e)); e.status = 'Kalibriermodus an'; n++; }
+    catch (err) {
+      if (aborted || err instanceof AbortError) { e.status = 'abgebrochen'; render(); throw err; }
+      e.status = 'Fehler: ' + err.message; log(`${e.name}: Kalibriermodus fehlgeschlagen – ${err.message} (wird normal gemessen)`, 'err');
+    }
+    render(); await sleep(setDevPause());
+  }
+  const w = num('fastadv', 1, 0.25, 10) * num('fastmeas', 2, 1, 20) * 2 + 2;
+  log(`Warte ${f(w, 1)} s, bis die Geräte neu gemessen haben…`);
+  await sleep(w * 1000);
+}
+
+$('bRestore').onclick = () => runRound(async () => {
+  log('--- Originalwerte wiederherstellen ---');
+  const orig = loadOrig();
+  for (const [id, o] of Object.entries(orig)) {
+    const e = devices.get(id);
+    if (!e) { log(`${o.name}: nicht in der Geräteliste – „Bekannte Geräte laden“ oder Gerät hinzufügen und nochmal versuchen.`, 'warn'); continue; }
+    e.status = 'stellt wieder her…'; render();
+    try {
+      await withRetry(e, 'stellt wieder her', () => restoreOne(e, o));
+      const cur = loadOrig(); delete cur[id]; saveOrig(cur); e.status = 'wiederhergestellt (OK)';
+    } catch (err) {
+      if (aborted || err instanceof AbortError) { e.status = 'abgebrochen'; render(); throw err; }
+      e.status = 'Fehler: ' + err.message; log(`${e.name}: ${err.message}`, 'err');
+    }
+    render(); await sleep(setDevPause());
+  }
+}, 'Wiederherstellen');
+
+async function runRound(fn, label, onEnd) {
   if (busy) return;
   busy = true; aborted = false; render();
   try { await fn(); } catch (err) { if (!(err instanceof AbortError)) log(label + ': ' + err.message, 'err'); }
+  if (onEnd) onEnd();
   if (aborted) log(label + ' abgebrochen.', 'warn');
   busy = false; aborted = false; render();
+  const nFast = Object.keys(loadOrig()).length;
+  if (nFast) log(`Erinnerung: Kalibriermodus noch aktiv bei ${nFast} Gerät(en) – „Originalwerte wiederherstellen“ nicht vergessen (Batterie).`, 'warn');
 }
 
 $('bAbort').onclick = () => {
@@ -349,6 +580,7 @@ $('bAbort').onclick = () => {
 
 $('bR1').onclick = () => runRound(async () => {
   avg = null; const n = +$('nmeas').value || 1;
+  if ($('fastmode').checked) await fastPhase();
   log('--- Runde 1: Messen ---');
   for (const e of devices.values()) {
     e.status = 'liest…'; e.newT = e.newH = null; render();
@@ -362,12 +594,21 @@ $('bR1').onclick = () => runRound(async () => {
   }
   const ok = [...devices.values()].filter(e => e.t != null);
   if (ok.length < 2) { log('Weniger als 2 Geräte gelesen – kein Durchschnitt.', 'err'); return; }
-  avg = { t: ok.reduce((a, e) => a + e.t, 0) / ok.length, h: ok.reduce((a, e) => a + e.h, 0) / ok.length };
-  for (const e of ok) { e.dT = avg.t - e.t; e.dH = avg.h - e.h; }
+  for (const e of ok) { e.tc = e.t; e.hc = e.h; }
+  if ($('tstamp').checked) {
+    const tms = ok.map(e => e.tm), span = (Math.max(...tms) - Math.min(...tms)) / 60000, lim = num('maxspread', 5, 1, 120);
+    const ages = ok.map(maxAge).filter(a => a != null), age = ages.length ? Math.max(...ages) : null;
+    log(`Messzeitraum: ${f(span, 1)} min (${new Date(Math.min(...tms)).toLocaleTimeString()} bis ${new Date(Math.max(...tms)).toLocaleTimeString()})` + (age != null ? `; Messwerte sind bis zu ${age} s alt (Mess-Intervall)` : ''), span > lim ? 'warn' : 'ok');
+    if (span > lim) log(`Warnung: Messzeitraum über ${lim} min – bei Temperatur-/Feuchteänderung in dieser Zeit werden die Offsets ungenau. Geräte näher zusammen/ruhiger legen oder Drift-Korrektur einschalten.`, 'warn');
+  }
+  if ($('drift').checked) await driftCorrect(ok, n);
+  avg = { t: ok.reduce((a, e) => a + e.tc, 0) / ok.length, h: ok.reduce((a, e) => a + e.hc, 0) / ok.length };
+  for (const e of ok) { e.dT = avg.t - e.tc; e.dH = avg.h - e.hc; }
   log(`Durchschnitt (${ok.length} Geräte): ${f(avg.t)} °C, ${f(avg.h)} %`, 'ok');
 }, 'Runde 1');
 
 $('bR2').onclick = () => runRound(async () => {
+  if (!avg) { log('Runde 2 braucht frische Werte aus Runde 1.', 'warn'); return; }
   log('--- Runde 2: Offsets setzen ---');
   const doT = $('doTemp').checked, doH = $('doHumi').checked;
   for (const e of devices.values()) {
@@ -385,7 +626,12 @@ $('bR2').onclick = () => runRound(async () => {
     render(); await sleep(setDevPause());
   }
   log('Fertig. Mit „Prüfen" kontrollieren (Geräte messen nur alle paar Sekunden – ggf. kurz warten).');
-}, 'Runde 2');
+}, 'Runde 2', () => {
+  // Egal ob fertig, Fehler oder Abbruch: die Differenzen aus Runde 1 sind verbraucht. Sonst würde ein zweiter Klick sie noch einmal aufaddieren.
+  for (const e of devices.values()) e.dT = e.dH = null;
+  avg = null;
+  log('Für weitere Korrekturen zuerst Runde 1 wiederholen.');
+});
 
 $('bR3').onclick = () => runRound(async () => {
   log('--- Prüfen ---');
@@ -422,6 +668,7 @@ $('bCopy').onclick = async () => {
   setTimeout(() => { b.textContent = old; }, 2000);
 };
 
+{ const nf = Object.keys(loadOrig()).length; if (nf) log(`Hinweis: Kalibriermodus war bei ${nf} Gerät(en) aktiv (Original gespeichert). Geräte hinzufügen/laden und „Originalwerte wiederherstellen“ klicken.`, 'warn'); }
 if (!navigator.bluetooth) log('Web Bluetooth nicht verfügbar – Chrome/Edge über https oder localhost verwenden.', 'err');
 render();
 </script>

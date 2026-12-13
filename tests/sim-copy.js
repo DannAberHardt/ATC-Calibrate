@@ -4,7 +4,7 @@ const code=html.split('<script>')[1].split('</script>')[0];
 // minimal DOM
 const els={};
 const mk=id=>els[id]||(els[id]={id,value:'',checked:true,textContent:'',innerHTML:'',disabled:false,children:[],appendChild(c){this.children.push(c)},set onclick(f){this._c=f},get onclick(){return this._c},scrollTop:0,scrollHeight:0});
-els.prefix=mk('prefix');els.prefix.value='ATC_';els.nmeas=mk('nmeas');els.nmeas.value='1';mk('dpause').value='0';
+els.prefix=mk('prefix');els.prefix.value='ATC_';els.nmeas=mk('nmeas');els.nmeas.value='1';mk('drift').checked=false;mk('fastmode').checked=false;mk('dpause').value='0';
 global.document={getElementById:mk,createElement:()=>({appendChild(){},set className(v){},textContent:''})};
 // mock devices
 function mkDev(name,ver,trueT,trueH,offT,offH){
