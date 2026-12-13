@@ -33,6 +33,7 @@
   <button id="bR1" disabled>Runde 1: Messen &amp; Durchschnitt</button>
   <button id="bR2" disabled>Runde 2: Offsets setzen</button>
   <button id="bR3" disabled>Prüfen</button>
+  <button id="bAbort" disabled style="background:#fdd;border:1px solid #b00">Abbrechen</button>
 </div>
 <div>
   Namensfilter: <input id="prefix" value="ATC_" size="8">
@@ -57,7 +58,16 @@
 const SVC = '00001f10-0000-1000-8000-00805f9b34fb';
 const CHR = '00001f1f-0000-1000-8000-00805f9b34fb';
 const $ = id => document.getElementById(id);
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+class AbortError extends Error { constructor() { super('Abgebrochen'); this.name = 'AbortError'; } }
+let aborted = false;
+const abortHooks = new Set(); // laufende Verbindungen/Wartezeiten, die beim Abbrechen sofort enden
+// Wartezeit, die beim Abbrechen sofort mit AbortError endet
+const sleep = ms => new Promise((res, rej) => {
+  if (aborted) return rej(new AbortError());
+  const h = () => { clearTimeout(t); abortHooks.delete(h); rej(new AbortError()); };
+  const t = setTimeout(() => { abortHooks.delete(h); res(); }, ms);
+  abortHooks.add(h);
+});
 const devices = new Map(); // id -> {dev, name, ver, cfgRaw, t, h, offT, offH, newT, newH, status, route}
 let avg = null;
 let busy = false;
@@ -90,6 +100,7 @@ function render() {
   $('bR1').disabled = busy || n < 2;
   $('bR2').disabled = busy || !avg;
   $('bR3').disabled = busy || n < 2;
+  $('bAbort').disabled = !busy || aborted;
 }
 
 function addDevice(dev) {
@@ -136,6 +147,7 @@ async function withRetry(e, label, fn) {
     catch (err) {
       last = err;
       try { e.dev.gatt.disconnect(); } catch (_) {}
+      if (aborted || err instanceof AbortError) throw new AbortError();
       log(`${e.name}: ${err.message} (Versuch ${i}/${n})`, i < n ? 'warn' : 'err');
       if (i < n) await sleep(setPause());
     }
@@ -145,14 +157,26 @@ async function withRetry(e, label, fn) {
 
 async function openSession(e) {
   const dev = e.dev;
-  let timer;
-  const server = await Promise.race([
-    dev.gatt.connect(),
-    new Promise((_, rej) => { timer = setTimeout(() => { try { dev.gatt.disconnect(); } catch (_) {} rej(new Error('Verbindungs-Timeout')); }, setConnTimeout()); })
-  ]).finally(() => clearTimeout(timer));
+  if (aborted) throw new AbortError();
+  let timer, rejectAbort;
+  const waiters = [];
+  const abortHook = () => {
+    try { dev.gatt.disconnect(); } catch (_) {}
+    if (rejectAbort) rejectAbort(new AbortError());
+    for (const w of waiters.splice(0)) w.reject(new AbortError());
+  };
+  abortHooks.add(abortHook);
+  let server;
+  try {
+    server = await Promise.race([
+      dev.gatt.connect(),
+      new Promise((_, rej) => { timer = setTimeout(() => { try { dev.gatt.disconnect(); } catch (_) {} rej(new Error('Verbindungs-Timeout')); }, setConnTimeout()); }),
+      new Promise((_, rej) => { rejectAbort = rej; })
+    ]);
+  } catch (err) { abortHooks.delete(abortHook); throw err; }
+  finally { clearTimeout(timer); rejectAbort = null; }
   const svc = await server.getPrimaryService(SVC);
   const chr = await svc.getCharacteristic(CHR);
-  const waiters = [];
   const handler = ev => {
     const v = ev.target.value;
     for (const w of waiters.slice()) if (w.test(v)) { waiters.splice(waiters.indexOf(w), 1); w.resolve(v); }
@@ -160,7 +184,7 @@ async function openSession(e) {
   chr.addEventListener('characteristicvaluechanged', handler);
   await chr.startNotifications();
   const waitFor = (id, minLen, timeout = setRespTimeout()) => new Promise((resolve, reject) => {
-    const w = { test: v => v.byteLength > minLen && v.getUint8(0) === id, resolve };
+    const w = { test: v => v.byteLength > minLen && v.getUint8(0) === id, resolve, reject };
     waiters.push(w);
     setTimeout(() => { const i = waiters.indexOf(w); if (i >= 0) { waiters.splice(i, 1); reject(new Error('Timeout Antwort 0x' + hex2(id))); } }, timeout);
   });
@@ -171,7 +195,7 @@ async function openSession(e) {
       await chr.writeValue(new Uint8Array(bytes));
       return p;
     },
-    close() { try { chr.removeEventListener('characteristicvaluechanged', handler); } catch (_) {} try { dev.gatt.disconnect(); } catch (_) {} }
+    close() { abortHooks.delete(abortHook); try { chr.removeEventListener('characteristicvaluechanged', handler); } catch (_) {} try { dev.gatt.disconnect(); } catch (_) {} }
   };
 }
 
@@ -260,10 +284,18 @@ async function writeOffsets(e, dT, dH, ctx = {}) {
 
 async function runRound(fn, label) {
   if (busy) return;
-  busy = true; render();
-  try { await fn(); } catch (err) { log(label + ': ' + err.message, 'err'); }
-  busy = false; render();
+  busy = true; aborted = false; render();
+  try { await fn(); } catch (err) { if (!(err instanceof AbortError)) log(label + ': ' + err.message, 'err'); }
+  if (aborted) log(label + ' abgebrochen.', 'warn');
+  busy = false; aborted = false; render();
 }
+
+$('bAbort').onclick = () => {
+  if (!busy || aborted) return;
+  aborted = true; render();
+  log('Abbrechen… trenne Verbindungen.', 'warn');
+  for (const h of [...abortHooks]) h();
+};
 
 $('bR1').onclick = () => runRound(async () => {
   avg = null; const n = +$('nmeas').value || 1;
@@ -271,7 +303,11 @@ $('bR1').onclick = () => runRound(async () => {
   for (const e of devices.values()) {
     e.status = 'liest…'; e.newT = e.newH = null; render();
     try { await withRetry(e, 'liest', () => readDevice(e, n)); e.status = 'OK'; log(`${e.name}: ${f(e.t)} °C, ${f(e.h)} %  (Offset T ${f(e.offT, 1)}, H ${f(e.offH, 1)})`, 'ok'); }
-    catch (err) { e.t = e.h = null; e.status = 'Fehler: ' + err.message; log(e.name + ': ' + err.message, 'err'); }
+    catch (err) {
+      e.t = e.h = null;
+      if (aborted) { e.status = 'abgebrochen'; render(); throw new AbortError(); }
+      e.status = 'Fehler: ' + err.message; log(e.name + ': ' + err.message, 'err');
+    }
     render(); await sleep(500);
   }
   const ok = [...devices.values()].filter(e => e.t != null);
@@ -292,7 +328,10 @@ $('bR2').onclick = () => runRound(async () => {
       await withRetry(e, 'schreibt', () => writeOffsets(e, doT ? e.dT : 0, doH ? e.dH : 0, ctx));
       e.status = 'Offset gesetzt (OK)';
       log(`${e.name}: Δ ${f(e.dT)} °C / ${f(e.dH)} % → Offset T ${f(e.newT, 2)}, H ${f(e.newH, 2)}`, 'ok');
-    } catch (err) { e.status = 'Fehler: ' + err.message; log(e.name + ': ' + err.message, 'err'); }
+    } catch (err) {
+      if (aborted) { e.status = 'abgebrochen (Offset evtl. schon gesetzt – „Prüfen“)'; render(); throw new AbortError(); }
+      e.status = 'Fehler: ' + err.message; log(e.name + ': ' + err.message, 'err');
+    }
     render(); await sleep(500);
   }
   log('Fertig. Mit „Prüfen" kontrollieren (Geräte messen nur alle paar Sekunden – ggf. kurz warten).');
@@ -304,7 +343,10 @@ $('bR3').onclick = () => runRound(async () => {
   for (const e of devices.values()) {
     e.status = 'liest…'; render();
     try { await withRetry(e, 'liest', () => readDevice(e, n)); e.status = 'OK'; log(`${e.name}: ${f(e.t)} °C, ${f(e.h)} %`, 'ok'); }
-    catch (err) { e.status = 'Fehler: ' + err.message; log(e.name + ': ' + err.message, 'err'); }
+    catch (err) {
+      if (aborted) { e.status = 'abgebrochen'; render(); throw new AbortError(); }
+      e.status = 'Fehler: ' + err.message; log(e.name + ': ' + err.message, 'err');
+    }
     render(); await sleep(500);
   }
   const ok = [...devices.values()].filter(e => e.t != null);

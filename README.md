@@ -23,6 +23,7 @@ Offset: Firmware < 0x47 im `0x55`-Block (int8, 0,1-Schritte, max ±12,7), ab 0x4
 ## Tests
     node tests/sim.js          # simulierte Geräte, beide Firmware-Zweige
     node tests/sim-flaky.js    # zusätzlich: Verbindungsfehler und ausbleibende Antworten
+    node tests/sim-abort.js    # Abbrechen-Button bei hängender Verbindung
 
 **Stand:** nur mit simulierten Geräten getestet, **nicht mit echter Hardware**.
 Der `0x25`-Zweig (Firmware ab 0x47) ist nur aus dem Quelltext des Original-Flashers abgeleitet.
