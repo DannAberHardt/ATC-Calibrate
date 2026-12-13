@@ -55,6 +55,9 @@
 
 <script>
 'use strict';
+// Wird beim Deploy (GitHub Action) durch die Commit-Nr. ersetzt; lokal bleibt der Platzhalter.
+const BUILD = '__BUILD__';
+document.title = 'ATC Thermometer Kalibrierung (' + (BUILD.startsWith('__') ? 'lokal' : BUILD) + ')';
 const SVC = '00001f10-0000-1000-8000-00805f9b34fb';
 const CHR = '00001f1f-0000-1000-8000-00805f9b34fb';
 const $ = id => document.getElementById(id);
