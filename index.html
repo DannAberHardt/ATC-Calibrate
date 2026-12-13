@@ -42,7 +42,8 @@
   Verbindungsversuche: <input id="retries" type="number" min="1" max="20" value="3" style="width:3.5em">
   &nbsp; Verbindungs-Timeout (s): <input id="ctimeout" type="number" min="3" max="120" value="15" style="width:3.5em">
   &nbsp; Antwort-Timeout (s): <input id="rtimeout" type="number" min="2" max="120" value="15" style="width:3.5em">
-  &nbsp; Pause zwischen Versuchen (s): <input id="pause" type="number" min="0" max="30" value="1.5" step="0.5" style="width:3.5em">
+  &nbsp; Pause zwischen Versuchen (s): <input id="pause" type="number" min="0" max="30" value="3" step="0.5" style="width:3.5em">
+  &nbsp; Pause zwischen Geräten (s): <input id="dpause" type="number" min="0" max="30" value="2" step="0.5" style="width:3.5em">
   <label><input type="checkbox" id="doTemp" checked> Temperatur</label>
   <label><input type="checkbox" id="doHumi" checked> Luftfeuchte</label>
   <label title="Zeigt alle vom Gerät empfangenen Rohdaten im Log"><input type="checkbox" id="dbg" checked> Debug-Log</label>
@@ -141,7 +142,8 @@ const num = (id, def, min, max) => { const v = parseFloat($(id).value); return i
 const setRetries = () => Math.round(num('retries', 3, 1, 20));
 const setConnTimeout = () => num('ctimeout', 15, 3, 120) * 1000;
 const setRespTimeout = () => num('rtimeout', 15, 2, 120) * 1000;
-const setPause = () => num('pause', 1.5, 0, 30) * 1000;
+const setPause = () => num('pause', 3, 0, 30) * 1000;
+const setDevPause = () => num('dpause', 2, 0, 30) * 1000;
 
 // Führt fn (eine komplette Verbindungs-Aktion) bis zu N-mal aus; trennt dazwischen sauber.
 async function withRetry(e, label, fn) {
@@ -154,7 +156,7 @@ async function withRetry(e, label, fn) {
       try { e.dev.gatt.disconnect(); } catch (_) {}
       if (aborted || err instanceof AbortError) throw new AbortError();
       log(`${e.name}: ${err.message} (Versuch ${i}/${n})`, i < n ? 'warn' : 'err');
-      if (i < n) await sleep(setPause());
+      if (i < n) await sleep(setPause() * i);
     }
   }
   throw last;
@@ -198,7 +200,7 @@ async function openSession(e) {
   let initRead = null;
   try { initRead = await chr.readValue(); if ($('dbg').checked) log(`${e.name} read ← ${hexs(initRead)}`); }
   catch (err) { if ($('dbg').checked) log(`${e.name}: readValue: ${err.message}`, 'warn'); }
-  const measP = waitFor(0x33, 6);
+  const measP = waitFor(0x33, 6, firstSlice());
   measP.catch(() => {});
   await chr.writeValue(new Uint8Array([0x33, 0xC8]));
   return {
@@ -210,6 +212,21 @@ async function openSession(e) {
     },
     close() { abortHooks.delete(abortHook); try { chr.removeEventListener('characteristicvaluechanged', handler); } catch (_) {} try { dev.gatt.disconnect(); } catch (_) {} }
   };
+}
+
+// Erste Messung: Antwortfenster in 3 Teile; kommt nichts, wird [0x33,0xC8] innerhalb derselben Verbindung erneut gesendet
+const firstSlice = () => Math.max(Math.min(3000, setRespTimeout()), setRespTimeout() / 3);
+async function firstMeasurement(e, s) {
+  let lastErr;
+  for (let i = 0; i < 3; i++) {
+    try { return parseMeas33(i === 0 ? await s.measP : await s.waitFor(0x33, 6, firstSlice())); }
+    catch (err) {
+      if (aborted || err instanceof AbortError) throw err;
+      lastErr = err;
+      if (i < 2) { log(`${e.name}: keine Messung, sende Kommando erneut (${i + 1}/2)`, 'warn'); await s.chr.writeValue(new Uint8Array([0x33, 0xC8])); }
+    }
+  }
+  throw lastErr;
 }
 
 // Config: aus dem initialen readValue(), falls dort schon ein 0x55-Block steht, sonst per Kommando 0x55
@@ -251,7 +268,7 @@ async function readDevice(e, n) {
   try {
     // 1) Messwert (wie Original-Flasher)
     const ts = [], hs = [];
-    let m = parseMeas33(await s.measP); ts.push(m.t); hs.push(m.h); e.vbat = m.vbat;
+    let m = await firstMeasurement(e, s); ts.push(m.t); hs.push(m.h); e.vbat = m.vbat;
     e.t = m.t; e.h = m.h;
     // 2) Config/Offsets: optional - ohne sie gibt es trotzdem Messwerte (Runde 2 braucht sie aber)
     try {
@@ -340,7 +357,7 @@ $('bR1').onclick = () => runRound(async () => {
       if (aborted) { e.status = 'abgebrochen'; render(); throw new AbortError(); }
       e.status = 'Fehler: ' + err.message; log(e.name + ': ' + err.message, 'err');
     }
-    render(); await sleep(500);
+    render(); await sleep(setDevPause());
   }
   const ok = [...devices.values()].filter(e => e.t != null);
   if (ok.length < 2) { log('Weniger als 2 Geräte gelesen – kein Durchschnitt.', 'err'); return; }
@@ -364,7 +381,7 @@ $('bR2').onclick = () => runRound(async () => {
       if (aborted) { e.status = 'abgebrochen (Offset evtl. schon gesetzt – „Prüfen“)'; render(); throw new AbortError(); }
       e.status = 'Fehler: ' + err.message; log(e.name + ': ' + err.message, 'err');
     }
-    render(); await sleep(500);
+    render(); await sleep(setDevPause());
   }
   log('Fertig. Mit „Prüfen" kontrollieren (Geräte messen nur alle paar Sekunden – ggf. kurz warten).');
 }, 'Runde 2');
@@ -379,7 +396,7 @@ $('bR3').onclick = () => runRound(async () => {
       if (aborted) { e.status = 'abgebrochen'; render(); throw new AbortError(); }
       e.status = 'Fehler: ' + err.message; log(e.name + ': ' + err.message, 'err');
     }
-    render(); await sleep(500);
+    render(); await sleep(setDevPause());
   }
   const ok = [...devices.values()].filter(e => e.t != null);
   if (ok.length) {
